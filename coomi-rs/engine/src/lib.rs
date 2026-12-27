@@ -23,6 +23,7 @@ pub use session::Session;
 pub use session::SessionMode;
 pub use session::SessionStore;
 pub use session::SessionSummary;
+pub use session::SnapshotImport;
 pub use types::AgentEvent;
 pub use types::AgentObserver;
 pub use types::ApprovalHandler;

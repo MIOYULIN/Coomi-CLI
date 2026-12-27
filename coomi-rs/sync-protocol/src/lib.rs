@@ -17,6 +17,8 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const PROTOCOL_VERSION: u8 = 1;
+/// Maximum size of the raw file, before base64 and envelope encoding.
+pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -101,6 +103,16 @@ pub enum Payload {
     Ping(Ping),
 }
 
+impl Payload {
+    fn metadata(&self) -> (&'static str, Option<Uuid>) {
+        match self {
+            Self::SessionSnapshot(s) => ("session_snapshot", Some(s.session_id)),
+            Self::Attachment(a) => ("attachment", Some(a.session_id)),
+            Self::Ping(_) => ("ping", None),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EncryptedEnvelope {
     pub v: u8,
@@ -134,16 +146,7 @@ pub fn seal(
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
         .map_err(|_| CryptoError::Authentication)?;
-    let session_id = match payload {
-        Payload::SessionSnapshot(value) => Some(value.session_id),
-        Payload::Attachment(value) => Some(value.session_id),
-        Payload::Ping(_) => None,
-    };
-    let kind = match payload {
-        Payload::SessionSnapshot(_) => "session_snapshot",
-        Payload::Attachment(_) => "attachment",
-        Payload::Ping(_) => "ping",
-    };
+    let (kind, session_id) = payload.metadata();
     Ok(EncryptedEnvelope {
         v: PROTOCOL_VERSION,
         from_device,
@@ -178,7 +181,11 @@ pub fn open(
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
         .map_err(|_| CryptoError::Authentication)?;
-    Ok(serde_json::from_slice(&plaintext)?)
+    let payload: Payload = serde_json::from_slice(&plaintext)?;
+    if payload.metadata() != (envelope.kind.as_str(), envelope.session_id) {
+        return Err(CryptoError::Authentication);
+    }
+    Ok(payload)
 }
 
 fn cipher_from_shared(

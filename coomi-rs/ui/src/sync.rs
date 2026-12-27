@@ -1,12 +1,21 @@
 //! Manual device handoff. The relay only receives public keys and sealed envelopes.
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{DateTime, Utc};
-use coomi_engine::SessionStore;
-use coomi_sync_protocol::{DeviceKeypair, EncryptedEnvelope, Payload, SessionSnapshot, open, seal};
+use coomi_engine::{SessionStore, SnapshotImport};
+use coomi_sync_protocol::{
+    Attachment, DeviceKeypair, EncryptedEnvelope, MAX_ATTACHMENT_BYTES, Payload, SessionSnapshot,
+    open, seal,
+};
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -16,6 +25,8 @@ const NETWORK: &str = "无法连接中继，请检查地址和网络";
 const CODE: &str = "配对码错误或已过期";
 const KEY: &str = "设备公钥异常，请核对配对设备";
 const SETUP: &str = "尚未配置流转，请运行 coomi sync config --relay <url> --name <设备名>";
+const TOO_LARGE: &str = "附件过大，单个文件不能超过 8 MB（8,388,608 字节）";
+const READ_FILE: &str = "无法读取附件，请检查文件路径和权限";
 
 #[derive(Debug, clap::Subcommand)]
 pub enum SyncCommand {
@@ -36,7 +47,13 @@ pub enum SyncCommand {
     Peers,
     /// Send a saved session to a paired device.
     Push { session_id: Uuid, device_id: Uuid },
-    /// Import waiting session snapshots.
+    /// Send a file (up to 8 MiB) to a paired device.
+    PushAttachment {
+        session_id: Uuid,
+        device_id: Uuid,
+        path: PathBuf,
+    },
+    /// Import waiting session snapshots and attachments.
     Pull,
 }
 
@@ -58,17 +75,47 @@ impl SyncCommand {
                 client.peers().await?;
                 client.peer_list()
             }
-            Self::Push { session_id, device_id } => {
+            Self::Push {
+                session_id,
+                device_id,
+            } => {
                 client.peers().await?;
                 let revision = client.push(*session_id, *device_id).await?;
-                Ok(format!("已推送会话 {session_id} 到 {device_id} (revision {revision})"))
+                Ok(format!(
+                    "已推送会话 {session_id} 到 {device_id} (revision {revision})"
+                ))
+            }
+            Self::PushAttachment {
+                session_id,
+                device_id,
+                path,
+            } => {
+                let attachment = read_attachment(*session_id, path)?;
+                client.peers().await?;
+                let request =
+                    client.message_request(*device_id, &Payload::Attachment(attachment))?;
+                send(request).await?;
+                Ok(format!("已推送附件到 {device_id}（会话 {session_id}）"))
             }
             Self::Pull => {
                 let result = client.pull(|id| Some(id) == active_session).await?;
-                let mut output = format!("已导入 {}，已跳过 {}，待处理 {}，确认失败 {}",
-                    result.imported.len(), result.skipped.len(), result.pending, result.ack_failed);
+                let mut output = format!(
+                    "已导入 {}，已跳过 {}，冲突 {}，附件 {}，待处理 {}，确认失败 {}",
+                    result.imported.len(),
+                    result.skipped.len(),
+                    result.conflicts.len(),
+                    result.attachments.len(),
+                    result.pending,
+                    result.ack_failed
+                );
                 for id in result.imported {
                     output.push_str(&format!("\n已导入 {id}"));
+                }
+                for path in result.conflicts {
+                    output.push_str(&format!("\n冲突副本：{}", path.display()));
+                }
+                for path in result.attachments {
+                    output.push_str(&format!("\n附件：{}", path.display()));
                 }
                 if result.active {
                     output.push_str("\n当前会话未覆盖，请切换到其他会话后重试拉取。");
@@ -84,6 +131,67 @@ impl SyncCommand {
 
 fn display_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+fn attachment_name(name: &str) -> Result<&str> {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if name.trim_end_matches(['.', ' ']).is_empty()
+        || name.contains(':')
+        || name.contains(char::is_control)
+    {
+        return Err("附件文件名无效");
+    }
+    Ok(name)
+}
+
+fn read_attachment(session_id: Uuid, path: &Path) -> Result<Attachment> {
+    let name = attachment_name(path.file_name().and_then(|s| s.to_str()).ok_or(READ_FILE)?)?;
+    if !path.is_file() {
+        return Err(READ_FILE);
+    }
+    let file = fs::File::open(path).map_err(|_| READ_FILE)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| READ_FILE)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(TOO_LARGE);
+    }
+    Ok(Attachment {
+        session_id,
+        name: name.to_owned(),
+        mime: "application/octet-stream".into(),
+        data_base64: B64.encode(bytes),
+    })
+}
+
+fn save_attachment(home: &Path, attachment: Attachment) -> Result<PathBuf> {
+    let name = attachment_name(&attachment.name)?;
+    if attachment.data_base64.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+        return Err(TOO_LARGE);
+    }
+    let bytes = B64.decode(attachment.data_base64).map_err(|_| INVALID)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(TOO_LARGE);
+    }
+    let root = home.join("sync-attachments");
+    let dir = root.join(attachment.session_id.to_string());
+    for folder in [&root, &dir] {
+        fs::create_dir_all(folder).map_err(|_| STORAGE)?;
+        if !folder.symlink_metadata().map_err(|_| STORAGE)?.is_dir() {
+            return Err(STORAGE);
+        }
+    }
+    let path = dir.join(name);
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|_| STORAGE)?;
+    file.write_all(&bytes).map_err(|_| STORAGE)?;
+    file.as_file().sync_all().map_err(|_| STORAGE)?;
+    file.persist(&path).map_err(|_| STORAGE)?;
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| STORAGE)?;
+    Ok(path)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +213,8 @@ struct Device {
     token: String,
     peers: Vec<Peer>,
     revisions: HashMap<Uuid, u64>,
+    #[serde(default)]
+    last_cursor: u64,
 }
 
 impl Device {
@@ -143,10 +253,20 @@ struct Message {
     envelope: EncryptedEnvelope,
 }
 
+fn message_cursor(message: &Value) -> Option<u64> {
+    let value = message
+        .get("cursor")
+        .or_else(|| message.get("id"))
+        .or_else(|| message.get("message_id"))?;
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
 #[derive(Default)]
 struct PullResult {
     imported: Vec<Uuid>,
     skipped: Vec<Uuid>,
+    conflicts: Vec<PathBuf>,
+    attachments: Vec<PathBuf>,
     pending: usize,
     active: bool,
     ack_failed: usize,
@@ -163,7 +283,7 @@ async fn send(request: RequestBuilder) -> Result<Response> {
         200..=299 => Ok(response),
         401 | 403 => Err("中继认证失败，请检查设备注册状态"),
         400 | 404 | 409 | 410 | 422 if response.url().path().ends_with("/redeem") => Err(CODE),
-        413 => Err("会话过大，中继无法接收"),
+        413 => Err("会话或附件过大，中继无法接收"),
         429 => Err("请求过于频繁，请稍后再试"),
         500..=599 => Err(NETWORK),
         _ => Err(INVALID),
@@ -297,6 +417,7 @@ impl<'a> SyncClient<'a> {
                 private_key: keys.private_key_bytes(),
                 peers: vec![],
                 revisions: self.device.take().map(|d| d.revisions).unwrap_or_default(),
+                last_cursor: 0,
             });
         }
         self.save()
@@ -354,7 +475,6 @@ impl<'a> SyncClient<'a> {
 
     async fn push(&mut self, session_id: Uuid, to_device_id: Uuid) -> Result<u64> {
         let d = self.device()?;
-        let key = d.peer_key(to_device_id)?;
         let session_json = SessionStore::new(self.home)
             .snapshot_json(session_id)
             .map_err(|_| "无法读取会话，请刷新后重试")?;
@@ -375,17 +495,7 @@ impl<'a> SyncClient<'a> {
             revision,
             session_json,
         };
-        let envelope = seal(
-            &d.keys()?,
-            &key,
-            d.device_id,
-            to_device_id,
-            &Payload::SessionSnapshot(snapshot),
-        )
-        .map_err(|_| KEY)?;
-        let request = d
-            .request(&self.http, reqwest::Method::POST, "messages")
-            .json(&json!({"to_device_id":to_device_id, "envelope":envelope}));
+        let request = self.message_request(to_device_id, &Payload::SessionSnapshot(snapshot))?;
         // Reserve before sending: even a timed-out POST may have been delivered.
         self.device
             .as_mut()
@@ -397,16 +507,22 @@ impl<'a> SyncClient<'a> {
         Ok(revision)
     }
 
-    fn decrypt(&self, envelope: &EncryptedEnvelope) -> Option<SessionSnapshot> {
+    fn message_request(&self, to_device_id: Uuid, payload: &Payload) -> Result<RequestBuilder> {
+        let d = self.device()?;
+        let key = d.peer_key(to_device_id)?;
+        let envelope =
+            seal(&d.keys()?, &key, d.device_id, to_device_id, payload).map_err(|_| KEY)?;
+        Ok(d.request(&self.http, reqwest::Method::POST, "messages")
+            .json(&json!({"to_device_id":to_device_id, "envelope":envelope})))
+    }
+
+    fn decrypt(&self, envelope: &EncryptedEnvelope) -> Option<Payload> {
         let d = self.device.as_ref()?;
         if envelope.to_device != d.device_id {
             return None;
         }
         let key = d.peer_key(envelope.from_device).ok()?;
-        match open(&d.keys().ok()?, &key, envelope).ok()? {
-            Payload::SessionSnapshot(s) if envelope.session_id == Some(s.session_id) => Some(s),
-            _ => None,
-        }
+        open(&d.keys().ok()?, &key, envelope).ok()
     }
 
     async fn ack(&self, id: &str) -> Result<()> {
@@ -419,17 +535,52 @@ impl<'a> SyncClient<'a> {
         Ok(())
     }
 
+    async fn messages(&self, since: u64) -> Result<Vec<Value>> {
+        let request = self.device()?.request(
+            &self.http,
+            reqwest::Method::GET,
+            &format!("messages?since={since}"),
+        );
+        list(request, "messages").await
+    }
+
+    async fn pending_messages(&mut self) -> Result<Vec<Value>> {
+        let since = self.device()?.last_cursor;
+        if since == 0 {
+            return self.messages(0).await;
+        }
+        // Some relays reject expired cursors; others silently return an empty
+        // page after a restart. Probe the unacked queue once in either case.
+        let rejected = match self.messages(since).await {
+            Ok(page) if page.is_empty() => false,
+            Ok(page)
+                if page
+                    .iter()
+                    .any(|m| message_cursor(m).is_some_and(|n| n <= since)) =>
+            {
+                true
+            }
+            Ok(page) => return Ok(page),
+            Err(INVALID) => true,
+            Err(e) => return Err(e),
+        };
+        let page = self.messages(0).await?;
+        if rejected || !page.is_empty() {
+            self.device.as_mut().ok_or(STORAGE)?.last_cursor = 0;
+            self.save()?;
+        }
+        Ok(page)
+    }
+
     async fn pull(&mut self, running: impl Fn(Uuid) -> bool) -> Result<PullResult> {
-        // Always request the unacknowledged queue, including earlier failed imports.
         self.peers().await?;
-        let request = self
-            .device()?
-            .request(&self.http, reqwest::Method::GET, "messages?since=0");
-        let messages: Vec<Value> = list(request, "messages").await?;
+        let mut messages = self.pending_messages().await?;
+        messages.sort_by_key(message_cursor);
         let store = SessionStore::new(self.home);
         let mut result = PullResult::default();
         for value in messages {
             result.pending += 1;
+            let cursor = message_cursor(&value);
             let Ok(message) = serde_json::from_value::<Message>(value) else {
                 continue;
             };
@@ -444,45 +595,60 @@ impl<'a> SyncClient<'a> {
                 }
                 _ => continue,
             };
-            let Some(snapshot) = self.decrypt(&message.envelope) else {
-                continue;
-            };
-            let Ok(updated_at) = snapshot.updated_at.parse::<DateTime<Utc>>() else {
-                continue;
-            };
-            let id = snapshot.session_id;
-            if running(id) {
-                result.active = true;
-                continue;
-            }
-            let previous = self
-                .device()?
-                .revisions
-                .get(&id)
-                .copied()
-                .unwrap_or_default();
-            let Ok(imported) = store.import_snapshot(
-                id,
-                updated_at,
-                snapshot.revision > previous,
-                &snapshot.session_json,
-            ) else {
-                continue;
-            };
-            if imported {
-                self.device
-                    .as_mut()
-                    .ok_or(STORAGE)?
-                    .revisions
-                    .insert(id, previous.max(snapshot.revision));
-                self.save()?;
-                result.imported.push(id);
-            } else {
-                result.skipped.push(id);
+            match self.decrypt(&message.envelope) {
+                Some(Payload::SessionSnapshot(snapshot)) => {
+                    let Ok(updated_at) = snapshot.updated_at.parse::<DateTime<Utc>>() else {
+                        continue;
+                    };
+                    let id = snapshot.session_id;
+                    if running(id) {
+                        result.active = true;
+                        continue;
+                    }
+                    let previous = self
+                        .device()?
+                        .revisions
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_default();
+                    let newer = snapshot.revision > previous;
+                    let Ok(outcome) =
+                        store.import_snapshot(id, updated_at, newer, &snapshot.session_json)
+                    else {
+                        continue;
+                    };
+                    if newer && !matches!(outcome, SnapshotImport::Conflict(_)) {
+                        self.device
+                            .as_mut()
+                            .ok_or(STORAGE)?
+                            .revisions
+                            .insert(id, snapshot.revision);
+                        self.save()?;
+                    }
+                    match outcome {
+                        SnapshotImport::Imported => result.imported.push(id),
+                        SnapshotImport::Unchanged => result.skipped.push(id),
+                        SnapshotImport::Conflict(path) => result.conflicts.push(path),
+                    }
+                }
+                Some(Payload::Attachment(attachment)) => {
+                    let Ok(path) = save_attachment(self.home, attachment) else {
+                        continue;
+                    };
+                    result.attachments.push(path);
+                }
+                _ => continue,
             }
             result.pending -= 1;
             if self.ack(&message_id).await.is_err() {
                 result.ack_failed += 1;
+            } else if result.pending == 0
+                && result.ack_failed == 0
+                && let Some(cursor) = cursor
+            {
+                // Never skip a failed import, active session or failed ACK.
+                self.device.as_mut().ok_or(STORAGE)?.last_cursor = cursor;
+                self.save()?;
             }
         }
         Ok(result)

@@ -214,6 +214,13 @@ pub struct SessionStore {
     directory: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SnapshotImport {
+    Imported,
+    Unchanged,
+    Conflict(PathBuf),
+}
+
 impl SessionStore {
     pub fn new(coomi_home: impl AsRef<Path>) -> Self {
         Self {
@@ -257,16 +264,58 @@ impl SessionStore {
         self.write_atomic(session.id, &persisted)
     }
 
-    fn write_atomic(&self, id: Uuid, value: &impl Serialize) -> Result<()> {
+    fn stage_json(&self, value: &impl Serialize) -> Result<tempfile::NamedTempFile> {
         use std::io::Write;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
         tmp.write_all(&serde_json::to_vec_pretty(value)?)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(self.path(id))
+        Ok(tmp)
+    }
+
+    fn write_atomic(&self, id: Uuid, value: &impl Serialize) -> Result<()> {
+        self.stage_json(value)?
+            .persist(self.path(id))
             .with_context(|| format!("failed to commit session {id}"))?;
         #[cfg(unix)]
         fs::File::open(&self.directory)?.sync_all()?;
         Ok(())
+    }
+
+    fn save_conflict(&self, id: Uuid, json: &serde_json::Value) -> Result<SnapshotImport> {
+        // An ACK can fail after the copy is durable. Reuse it on redelivery.
+        let prefix = format!("{id}.conflict-");
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix)
+                && name.ends_with(".json")
+                && entry.file_type()?.is_file()
+                && serde_json::from_slice::<serde_json::Value>(&fs::read(entry.path())?)
+                    .ok()
+                    .as_ref()
+                    == Some(json)
+            {
+                return Ok(SnapshotImport::Conflict(entry.path()));
+            }
+        }
+        let mut tmp = self.stage_json(json)?;
+        let mut timestamp = Utc::now().timestamp();
+        loop {
+            let path = self.directory.join(format!("{prefix}{timestamp}.json"));
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    fs::File::open(&self.directory)?.sync_all()?;
+                    return Ok(SnapshotImport::Conflict(path));
+                }
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    tmp = e.file;
+                    timestamp += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Validate the stored session without dropping fields from other clients.
@@ -284,7 +333,7 @@ impl SessionStore {
         updated_at: DateTime<Utc>,
         newer_revision: bool,
         json: &serde_json::Value,
-    ) -> Result<bool> {
+    ) -> Result<SnapshotImport> {
         let incoming = Session::deserialize(json)?;
         anyhow::ensure!(incoming.id == id, "snapshot ID mismatch");
         anyhow::ensure!(
@@ -297,10 +346,17 @@ impl SessionStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match fs::read(self.path(id)) {
             Ok(bytes) => {
-                let local: Session = serde_json::from_slice(&bytes)?;
+                let mut local_json: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let local = Session::deserialize(&local_json)?;
                 anyhow::ensure!(local.id == id, "local session ID mismatch");
-                if !newer_revision && updated_at <= local.updated_at {
-                    return Ok(false);
+                // A timestamp-only touch is not a content change. Compare all other
+                // fields, including extensions not understood by this client.
+                local_json["updated_at"] = json["updated_at"].clone();
+                if &local_json == json {
+                    return Ok(SnapshotImport::Unchanged);
+                }
+                if !newer_revision || updated_at < local.updated_at {
+                    return self.save_conflict(id, json);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -309,7 +365,7 @@ impl SessionStore {
             Err(error) => return Err(error.into()),
         }
         self.write_atomic(id, json)?;
-        Ok(true)
+        Ok(SnapshotImport::Imported)
     }
 
     pub fn load(&self, id: Uuid) -> Result<Session> {
@@ -390,7 +446,9 @@ impl SessionStore {
         let mut summaries = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
-            if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+            if entry.path().extension().and_then(|value| value.to_str()) != Some("json")
+                || entry.file_name().to_string_lossy().contains(".conflict-")
+            {
                 continue;
             }
             let Ok(bytes) = fs::read(entry.path()) else {
@@ -588,7 +646,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshots_preserve_unknown_fields_and_compare_revision_or_time() {
+    fn snapshots_preserve_unknown_fields_and_require_revision_and_time() {
+        use SnapshotImport::*;
         let home = tempfile::tempdir().expect("home");
         let store = SessionStore::new(home.path());
         let mut session = Session::new("provider", "model", home.path().into());
@@ -598,19 +657,43 @@ mod tests {
         let mut json = serde_json::to_value(session).expect("session");
         json["extra"] = serde_json::json!({"version": 5});
         json["messages"][0]["extra"] = true.into();
-        assert!(store.import_snapshot(id, at, true, &json).expect("import"));
+        assert_eq!(
+            store.import_snapshot(id, at, true, &json).expect("import"),
+            Imported
+        );
         assert_eq!(store.snapshot_json(id).expect("snapshot"), json);
 
         json["model"] = "new model".into();
-        assert!(!store.import_snapshot(id, at, false, &json).expect("replay"));
+        let Conflict(copy) = store.import_snapshot(id, at, false, &json).expect("fork") else {
+            panic!("expected conflict");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(copy).expect("copy"))
+                .expect("json"),
+            json
+        );
         assert_eq!(store.load(id).expect("original").model, "model");
-        assert!(store.import_snapshot(id, at, true, &json).expect("revision"));
+        assert_eq!(
+            store
+                .import_snapshot(id, at, true, &json)
+                .expect("revision"),
+            Imported
+        );
         let later = at + chrono::Duration::seconds(1);
         json["updated_at"] = later.to_rfc3339().into();
-        assert!(store.import_snapshot(id, later, false, &json).expect("newer"));
-        json["updated_at"] = at.to_rfc3339().into();
-        assert!(!store.import_snapshot(id, at, false, &json).expect("older"));
-        assert_eq!(store.load(id).expect("latest").updated_at, later);
+        assert_eq!(
+            store
+                .import_snapshot(id, later, true, &json)
+                .expect("touch"),
+            Unchanged
+        );
+        json["extra"]["version"] = 6.into();
+        assert!(matches!(
+            store.import_snapshot(id, later, false, &json),
+            Ok(Conflict(_))
+        ));
+        assert_eq!(store.load(id).expect("latest").updated_at, at);
+        assert_eq!(store.list(None).expect("list").len(), 1);
     }
 
     #[test]
