@@ -1004,7 +1004,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         help_line("Ctrl+C", "Cancel a turn, clear input, or exit"),
         Line::from(""),
         Line::from(Span::styled(
-            "Slash commands: /status /compact /model /history /loop /plan /exit_plan /memory /mcp /skills /settings /new /clear /quit",
+            "Slash commands: /status /sync /compact /model /history /loop /plan /exit_plan /memory /mcp /skills /settings /new /clear /quit",
             Style::default().fg(theme::MUTED),
         )),
     ];
@@ -2570,6 +2570,7 @@ fn command_slash(action: super::CommandAction) -> &'static str {
         super::CommandAction::History => "/history",
         super::CommandAction::Models => "/model",
         super::CommandAction::Status => "/status",
+        super::CommandAction::Sync => "/sync",
         super::CommandAction::Compact => "/compact",
         super::CommandAction::Catalog => "/catalog",
         super::CommandAction::Mcp => "/mcp",

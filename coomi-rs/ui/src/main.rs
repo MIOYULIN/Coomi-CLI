@@ -36,6 +36,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod clipboard;
+mod sync;
 mod terminal_ui;
 
 #[derive(Debug, Parser)]
@@ -107,6 +108,11 @@ enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
+    /// Pair devices and transfer encrypted session snapshots.
+    Sync {
+        #[command(subcommand)]
+        command: sync::SyncCommand,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -149,6 +155,13 @@ async fn main() -> Result<()> {
             (!all).then_some(&paths.cwd),
         )?,
         Some(Command::Catalog { command }) => run_catalog(command, &paths.home)?,
+        Some(Command::Sync { command }) => {
+            let output = command
+                .run(&paths.home, None)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!("{output}");
+        }
         Some(Command::Exec { prompt }) => {
             let prompt = if prompt.is_empty() {
                 read_stdin_prompt()?

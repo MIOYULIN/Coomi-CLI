@@ -7,6 +7,7 @@ use super::Cli;
 use super::RuntimePaths;
 use super::load_registry;
 use super::provider_for_session;
+use super::sync::SyncCommand;
 use super::system_prompt;
 use anyhow::Context;
 use anyhow::Result;
@@ -694,6 +695,7 @@ enum CommandAction {
     History,
     Models,
     Status,
+    Sync,
     Compact,
     Catalog,
     Mcp,
@@ -734,6 +736,11 @@ const COMMANDS: &[CommandItem] = &[
         label: "Session status",
         detail: "Show model, policy, context, Plan, and Loop",
         action: CommandAction::Status,
+    },
+    CommandItem {
+        label: "Sync devices",
+        detail: "Device handoff: status, peers, pull",
+        action: CommandAction::Sync,
     },
     CommandItem {
         label: "Compact context",
@@ -827,6 +834,7 @@ struct TuiState {
     catalog_busy: Option<String>,
     auto_config_busy: bool,
     settings_busy: bool,
+    sync_busy: bool,
     update_status: String,
     status: String,
     context_status: ContextStatus,
@@ -883,6 +891,7 @@ impl TuiState {
             catalog_busy: None,
             auto_config_busy: false,
             settings_busy: false,
+            sync_busy: false,
             update_status: "Checking for updates".into(),
             status: "Ready".into(),
             context_status: ContextStatus::default(),
@@ -1148,6 +1157,10 @@ fn refresh_settings_state(app: &mut TuiState, refresh: SettingsRefresh) {
 }
 
 enum RuntimeEvent {
+    SyncFinished {
+        pull: bool,
+        result: std::result::Result<String, &'static str>,
+    },
     Agent {
         generation: u64,
         event: AgentEvent,
@@ -1590,6 +1603,20 @@ fn start_side_session(
 
 fn handle_runtime_event(app: &mut TuiState, runtime_event: RuntimeEvent) {
     match runtime_event {
+        RuntimeEvent::SyncFinished { pull, result } => {
+            app.sync_busy = false;
+            if pull {
+                app.refresh_sessions();
+            }
+            match result {
+                Ok(text) => {
+                    for line in text.lines() {
+                        app.push_notice(NoticeKind::Success, line);
+                    }
+                }
+                Err(error) => app.push_notice(NoticeKind::Error, error),
+            }
+        }
         RuntimeEvent::CatalogInstalled { id, result } => {
             app.catalog_busy = None;
             match result {
@@ -2205,6 +2232,7 @@ fn execute_slash_command(
         }
         "/history" | "/sessions" => app.open_overlay(OverlayKind::History),
         "/status" => show_session_status(app),
+        "/sync" => start_sync(app, argument.trim(), runtime_tx),
         "/compact" => start_manual_compaction(app, runtime_tx.clone()),
         "/mcp" => open_settings_tab(app, SettingsTab::Mcp, runtime_tx.clone()),
         "/skill" | "/skills" => open_settings_tab(app, SettingsTab::Skills, runtime_tx.clone()),
@@ -2256,6 +2284,36 @@ fn open_settings_tab(
         settings.tab = tab;
         settings.selected = 0;
     }
+}
+
+fn start_sync(app: &mut TuiState, argument: &str, tx: mpsc::UnboundedSender<RuntimeEvent>) {
+    let command = match argument {
+        "status" => SyncCommand::Status,
+        "peers" => SyncCommand::Peers,
+        "pull" => SyncCommand::Pull,
+        _ => {
+            app.push_notice(NoticeKind::Warning, "/sync status | /sync peers | /sync pull");
+            app.push_notice(
+                NoticeKind::Warning,
+                "配置、配对和推送请使用 CLI：coomi sync config | pair | redeem | push（coomi sync --help）",
+            );
+            return;
+        }
+    };
+    if app.sync_busy {
+        app.push_notice(NoticeKind::Warning, "流转正在进行，请稍后重试");
+        return;
+    }
+    app.sync_busy = true;
+    let home = app.home.clone();
+    let active = app.session.id;
+    tokio::spawn(async move {
+        let result = command.run(&home, Some(active)).await;
+        let _ = tx.send(RuntimeEvent::SyncFinished {
+            pull: matches!(command, SyncCommand::Pull),
+            result,
+        });
+    });
 }
 
 fn show_session_status(app: &mut TuiState) {
@@ -2790,6 +2848,13 @@ fn handle_overlay_key(
             mark_selected_session_for_delete(app)
         }
         KeyCode::Enter => activate_overlay_selection(app, runtime_tx)?,
+        KeyCode::Char(' ') if kind == Some(OverlayKind::Commands)
+            && app.editor.text() == "/"
+            && app.overlay.as_ref().is_some_and(|o| o.query.text() == "sync") =>
+        {
+            app.close_overlay();
+            app.editor.set("/sync ");
+        }
         KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(overlay) = &mut app.overlay {
                 overlay.query.insert(character);
@@ -2887,6 +2952,10 @@ fn activate_overlay_selection(
             }
         }
         OverlayKind::History => {
+            if app.sync_busy {
+                app.status = "Wait for sync to finish before resuming a session".into();
+                return Ok(());
+            }
             if !require_idle(app, "resume another session") {
                 return Ok(());
             }
@@ -2922,6 +2991,13 @@ fn apply_command_action(
         CommandAction::Status => {
             app.close_overlay();
             show_session_status(app);
+        }
+        CommandAction::Sync => {
+            app.close_overlay();
+            if app.editor.text() == "/" {
+                app.editor.clear();
+            }
+            start_sync(app, "", runtime_tx);
         }
         CommandAction::Compact => start_manual_compaction(app, runtime_tx),
         CommandAction::Catalog => app.open_overlay(OverlayKind::Catalog),
@@ -4216,6 +4292,30 @@ mod tests {
             state.timeline.last(),
             Some(TimelineEntry::Assistant(text)) if text == "first second"
         ));
+    }
+
+    #[tokio::test]
+    async fn sync_commands_reach_the_timeline_without_sending_a_prompt() {
+        let (_home, mut state) = test_state();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        for command in ["/sync status", "/sync peers", "/sync pull"] {
+            for c in command.chars() {
+                handle_key(&mut state, KeyEvent::from(KeyCode::Char(c)), sender.clone())
+                    .expect("type command");
+            }
+            assert_eq!(state.editor.text(), command);
+            handle_key(&mut state, KeyEvent::from(KeyCode::Enter), sender.clone())
+                .expect("submit");
+            assert!(state.sync_busy);
+            handle_runtime_event(&mut state, receiver.recv().await.expect("sync event"));
+            assert!(!state.sync_busy);
+            assert!(matches!(state.timeline.last(), Some(TimelineEntry::Notice { text, .. })
+                if text.contains("coomi sync config")));
+        }
+        execute_slash_command(&mut state, "/sync redeem 000123", sender).expect("help");
+        assert!(matches!(state.timeline.last(), Some(TimelineEntry::Notice { text, .. })
+            if text.contains("coomi sync --help") && !text.contains("000123")));
+        assert!(state.session.messages.is_empty());
     }
 
     #[test]

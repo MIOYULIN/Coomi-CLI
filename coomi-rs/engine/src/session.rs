@@ -254,28 +254,62 @@ impl SessionStore {
             }
             persisted.pinned = existing.pinned;
         }
-        let bytes = serde_json::to_vec_pretty(&persisted)?;
-        // 原子写：先写临时文件再 rename，避免崩溃/断电留下截断的 JSON，
-        // 防止会话记录“莫名消失”（损坏文件此前会被 load 失败后静默丢弃）。
-        let tmp = self.directory.join(format!("{}.json.tmp", session.id));
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)
-                .with_context(|| format!("failed to write session {}", tmp.display()))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &path).with_context(|| {
-            format!(
-                "failed to commit session {} ({} -> {})",
-                session.id,
-                tmp.display(),
-                path.display()
-            )
-        })?;
+        self.write_atomic(session.id, &persisted)
+    }
+
+    fn write_atomic(&self, id: Uuid, value: &impl Serialize) -> Result<()> {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
+        tmp.write_all(&serde_json::to_vec_pretty(value)?)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.path(id))
+            .with_context(|| format!("failed to commit session {id}"))?;
         #[cfg(unix)]
         fs::File::open(&self.directory)?.sync_all()?;
         Ok(())
+    }
+
+    /// Validate the stored session without dropping fields from other clients.
+    pub fn snapshot_json(&self, id: Uuid) -> Result<serde_json::Value> {
+        let bytes = fs::read(self.path(id))?;
+        let session: Session = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(session.id == id, "session ID mismatch");
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Revisions are tracked by the sync client; local edits can advance only the timestamp.
+    pub fn import_snapshot(
+        &self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        newer_revision: bool,
+        json: &serde_json::Value,
+    ) -> Result<bool> {
+        let incoming = Session::deserialize(json)?;
+        anyhow::ensure!(incoming.id == id, "snapshot ID mismatch");
+        anyhow::ensure!(
+            incoming.updated_at == updated_at,
+            "snapshot timestamp mismatch"
+        );
+        let _guard = SESSION_WRITE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match fs::read(self.path(id)) {
+            Ok(bytes) => {
+                let local: Session = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(local.id == id, "local session ID mismatch");
+                if !newer_revision && updated_at <= local.updated_at {
+                    return Ok(false);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.directory)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.write_atomic(id, json)?;
+        Ok(true)
     }
 
     pub fn load(&self, id: Uuid) -> Result<Session> {
@@ -330,11 +364,7 @@ impl SessionStore {
         if let Some(pinned) = pinned {
             session.pinned = pinned;
         }
-        let tmp = self.directory.join(format!("{}.json.tmp", session.id));
-        fs::write(&tmp, serde_json::to_vec_pretty(&session)?)
-            .with_context(|| format!("failed to write session {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("failed to commit session metadata {}", session.id))?;
+        self.write_atomic(id, &session)?;
         Ok(session)
     }
 
@@ -556,6 +586,52 @@ fn summarize_assistant(content: &str, head_tail: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_preserve_unknown_fields_and_compare_revision_or_time() {
+        let home = tempfile::tempdir().expect("home");
+        let store = SessionStore::new(home.path());
+        let mut session = Session::new("provider", "model", home.path().into());
+        session.messages.push(ChatMessage::user("hello"));
+        let id = session.id;
+        let at = session.updated_at;
+        let mut json = serde_json::to_value(session).expect("session");
+        json["extra"] = serde_json::json!({"version": 5});
+        json["messages"][0]["extra"] = true.into();
+        assert!(store.import_snapshot(id, at, true, &json).expect("import"));
+        assert_eq!(store.snapshot_json(id).expect("snapshot"), json);
+
+        json["model"] = "new model".into();
+        assert!(!store.import_snapshot(id, at, false, &json).expect("replay"));
+        assert_eq!(store.load(id).expect("original").model, "model");
+        assert!(store.import_snapshot(id, at, true, &json).expect("revision"));
+        let later = at + chrono::Duration::seconds(1);
+        json["updated_at"] = later.to_rfc3339().into();
+        assert!(store.import_snapshot(id, later, false, &json).expect("newer"));
+        json["updated_at"] = at.to_rfc3339().into();
+        assert!(!store.import_snapshot(id, at, false, &json).expect("older"));
+        assert_eq!(store.load(id).expect("latest").updated_at, later);
+    }
+
+    #[test]
+    fn invalid_snapshots_never_replace_a_session() {
+        let home = tempfile::tempdir().expect("home");
+        let store = SessionStore::new(home.path());
+        let session = Session::new("provider", "model", home.path().into());
+        let id = session.id;
+        let at = session.updated_at;
+        store.save(&session).expect("save");
+        let original = store.snapshot_json(id).expect("original");
+        let mut json = original.clone();
+        json["id"] = Uuid::new_v4().to_string().into();
+        assert!(store.import_snapshot(id, at, true, &json).is_err());
+        json["id"] = original["id"].clone();
+        let later = at + chrono::Duration::seconds(1);
+        assert!(store.import_snapshot(id, later, true, &json).is_err());
+        json["messages"] = false.into();
+        assert!(store.import_snapshot(id, at, true, &json).is_err());
+        assert_eq!(store.snapshot_json(id).expect("unchanged"), original);
+    }
 
     #[test]
     fn saves_lists_and_loads_sessions() {
