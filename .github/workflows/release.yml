@@ -72,6 +72,8 @@ jobs:
   release:
     name: Create Release
     needs: build
+    # 单个平台 runner 排队超时被取消时，仍发布其余平台已构建的产物
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
